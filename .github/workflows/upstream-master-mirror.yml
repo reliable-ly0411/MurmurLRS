@@ -1,0 +1,97 @@
+name: Fast-forward upstream master mirror
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-master-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository == 'reliable-ly0411/MurmurLRS' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Mirror the exact upstream commit without checking it out
+        shell: bash
+        env:
+          MIRROR_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == 'reliable-ly0411/MurmurLRS' ]]
+          [[ "$GITHUB_REF" == 'refs/heads/master' ]]
+
+          upstream_url='https://github.com/PotatoSpudowski/MurmurLRS.git'
+          target_url='https://github.com/reliable-ly0411/MurmurLRS.git'
+          upstream_ref='refs/heads/master'
+          mirror_ref='refs/heads/upstream-master'
+
+          read_ref() {
+            local result sha ref rest
+            result=$(git ls-remote --exit-code --refs "$1" "$2") || return "$?"
+            [[ "$result" != *$'\n'* ]] || return 4
+            read -r sha ref rest <<< "$result"
+            [[ "$sha" =~ ^[0-9a-f]{40}$ && "$ref" == "$2" && -z "$rest" ]] || return 4
+            printf '%s\n' "$sha"
+          }
+
+          new=$(read_ref "$upstream_url" "$upstream_ref")
+          old=''
+          if old=$(read_ref "$target_url" "$mirror_ref"); then
+            if [[ "$new" == "$old" ]]; then
+              printf 'Mirror already points to `%s`.\n' "$new" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          else
+            status=$?
+            if [[ "$status" != 2 ]]; then
+              echo '::error::Unable to read the mirror ref; did not push.'
+              exit 1
+            fi
+          fi
+
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+          git init --bare --quiet "$scratch"
+          git -C "$scratch" fetch --quiet --no-tags --no-recurse-submodules "$upstream_url" "$upstream_ref:refs/mirror/source"
+          if [[ $(git -C "$scratch" rev-parse refs/mirror/source) != "$new" ]]; then
+            echo '::error::Upstream changed during the fetch; retry without changing the mirror.'
+            exit 1
+          fi
+
+          if [[ -n "$old" ]]; then
+            git -C "$scratch" fetch --quiet --no-tags --no-recurse-submodules "$target_url" "$mirror_ref:refs/mirror/previous"
+            if [[ $(git -C "$scratch" rev-parse refs/mirror/previous) != "$old" ]]; then
+              echo '::error::Mirror changed during the fetch; retry without overwriting it.'
+              exit 1
+            fi
+            if ! git -C "$scratch" merge-base --is-ancestor "$old" "$new"; then
+              echo '::error::Mirror is not an ancestor of the upstream tip; no force-push.'
+              exit 1
+            fi
+          fi
+
+          # The built-in token is sent only to this repository for the non-force push.
+          # Its push does not dispatch the upstream workflows present in the mirrored tree.
+          auth=$(printf '%s' "x-access-token:$MIRROR_TOKEN" | base64 -w0)
+          printf '::add-mask::%s\n' "$auth"
+          if ! GIT_CONFIG_COUNT=1 \
+               GIT_CONFIG_KEY_0="http.$target_url.extraHeader" \
+               GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
+               git -C "$scratch" push --porcelain "$target_url" "$new:$mirror_ref"; then
+            echo '::error::GitHub rejected the non-force mirror push. The job will not force-push or broaden token permissions.'
+            exit 1
+          fi
+          unset auth MIRROR_TOKEN
+
+          [[ $(read_ref "$target_url" "$mirror_ref") == "$new" ]]
+          printf 'Mirror updated from `%s` to `%s`.\n' "${old:-not yet created}" "$new" >> "$GITHUB_STEP_SUMMARY"

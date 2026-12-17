@@ -16,6 +16,12 @@
 
 MurmurLRS is an open-source radio-link security project that adds Ascon-128 packet encryption, truncated authentication tags, and keyed frequency hopping to ExpressLRS. Packet sizes stay unchanged; cleartext SYNC packets are still used for radio synchronization. Protocol guarantees and current limitations are documented below.
 
+> [!WARNING]
+> **Use v0.10.0 for bench tests only. Do not fly.**
+> If the transmitter receives no authenticated telemetry for five seconds, it stops sending control commands. This can happen even when the receiver can still hear the transmitter. Both directions must work to restore control.
+>
+> Thanks to [MUSTARDTIGERFPV for reporting this issue](https://github.com/ExpressLRS/ExpressLRS/discussions/1861#discussioncomment-20471232). We reproduced the loss of control commands in a host test and are working on a fix.
+
 ## Quick facts
 
 - **What it is:** encrypted and authenticated ExpressLRS for FPV and RC links. It uses Ascon-128 AEAD, 14-bit tags for standard packets, 16-bit tags for full-resolution packets, keyed frequency hopping (FHSSv2), a replay window, and authenticated session keys.
@@ -54,6 +60,8 @@ Use the same MurmurLRS revision, binding phrase, and compatible RF settings on b
 - **Swarm ID** ([#12](https://github.com/PotatoSpudowski/MurmurLRS/issues/12)). Multiple RX addresses on one TX. One operator, multiple craft, no channel conflicts.
 
 - **Forward secrecy** ([#14](https://github.com/PotatoSpudowski/MurmurLRS/issues/14)). Ephemeral key agreement is under discussion. The current PSK-based session protocol does not provide forward secrecy.
+
+- **Optional stronger authentication tag** ([#24](https://github.com/PotatoSpudowski/MurmurLRS/issues/24)). A 32-bit tag mode for users who need stronger forgery resistance and accept extra airtime or a packet layout change. The current 14-bit and 16-bit tags remain the default.
 
 ---
 
@@ -112,6 +120,7 @@ RC/data packet sizes and air rates stay unchanged; the authentication tag replac
 ## Security limits
 
 - Authentication tags are only 14 or 16 bits. An idealized single independent tag guess succeeds with probability 1/16,384 or 1/65,536; trying several counter candidates increases the number of verification opportunities.
+  An optional stronger 32-bit tag mode is tracked in [#24](https://github.com/PotatoSpudowski/MurmurLRS/issues/24).
 - Phrase derivation is a fast hash, not password stretching. The ELRS UID also permits checking phrase guesses, so use a high-entropy, unique phrase. Disclosure of the UID alone no longer directly determines the key.
 - Session freshness depends on boot entropy. The firmware negotiates directional traffic keys before accepting application packets, preserves replay history through rate/connection changes, and suspends traffic for rekey before counter exhaustion. On-device entropy and restart behavior require hardware validation.
 - SYNC packets remain cleartext and use the stock CRC; they are not authenticated by the packet AEAD.

@@ -470,7 +470,7 @@ void ICACHE_RAM_ATTR LinkStatsToOta(OTA_LinkStats_s * const ls)
 #define GenerateOtaDataDl(ota, member, ls)  {\
    const size_t dataLen = sizeof(otaPkt.ota.member.payload); \
    otaPkt.ota.data_dl.stubbornAck = DataUlReceiver.GetCurrentConfirm(); \
-   if (geminiMode) \
+   if (geminiMode && OTA_GEMINI_SPLIT_DL) \
     { \
         sendGeminiBuffer = true; \
         WORD_ALIGNED_ATTR uint8_t geminiSpanBuffer[2 * dataLen] = {0}; \
@@ -855,6 +855,24 @@ void ICACHE_RAM_ATTR HWtimerCallbackTock()
     #endif
 }
 
+#if defined(MURMUR_ENCRYPT)
+static uint32_t murmurLostMillis; // when the slot timer stopped, for MurmurResyncCounter()
+static uint8_t murmurLockedRate, murmurAltRate; // rate we connected on, rate a SYNC moved us to
+static uint8_t murmurSeenRate; // rate the locked-rate fallback last saw
+static uint32_t murmurAltSince; // when the locked receiver last changed rate
+
+// Authenticated packets in the last half second, decrypted at OtaNonce itself, prove
+// our nonce and FHSS position. The TX's current SYNC always agrees with them, so one
+// that does not is stale and is ignored. Only authenticated packets update
+// LastValidPacket. A disconnect or rate change resets the counter lock, so the proof
+// never carries over; a slot slip (packets decrypting at OtaNonce - 1) lets SYNC
+// correct the clock as before.
+static bool ICACHE_RAM_ATTR murmurLinkProven(uint32_t now)
+{
+    return connectionState != disconnected && MurmurNonceAligned() && now - LastValidPacket < 500;
+}
+#endif
+
 void LostConnection(bool resumeRx)
 {
     DBGLN("lost conn fc=%d fo=%d", FreqCorrection, hwTimer::getFreqOffset());
@@ -862,6 +880,7 @@ void LostConnection(bool resumeRx)
 #if defined(MURMUR_ENCRYPT)
     extern void MurmurResetCounter();
     MurmurResetCounter();
+    if (connectionState != disconnected) murmurLostMillis = millis();
 #endif
 
     setConnectionState(disconnected); //set lost connection
@@ -927,6 +946,9 @@ void GotConnection(unsigned long now)
     }
 
     LockRFmode = firmwareOptions.lock_on_first_connection;
+#if defined(MURMUR_ENCRYPT)
+    murmurLockedRate = murmurAltRate = murmurSeenRate = ExpressLRS_currAirRate_Modparams->index;
+#endif
 
     setConnectionState(connected); //we got a packet, therefore no lost connection
     RXtimerState = tim_tentative;
@@ -1095,6 +1117,11 @@ static bool ICACHE_RAM_ATTR ProcessRfPacket_SYNC(uint32_t const now, OTA_Sync_s 
         return false;
     }
 
+#if defined(MURMUR_ENCRYPT)
+    if (murmurLinkProven(now) && (otaSync->nonce != OtaNonce || otaSync->fhssIndex != FHSSgetCurrIndex()))
+        return false;
+#endif
+
     LastSyncPacket = now;
 #if defined(DEBUG_RX_SCOREBOARD)
     DBGW('s');
@@ -1152,8 +1179,10 @@ static bool ICACHE_RAM_ATTR ProcessRfPacket_SYNC(uint32_t const now, OTA_Sync_s 
         if (connectionState == disconnected) {
             FHSSsetCurrIndex(otaSync->fhssIndex);
             OtaNonce = otaSync->nonce;
-            extern void MurmurResetCounter();
-            MurmurResetCounter();
+            extern void MurmurResyncCounter(uint32_t missedSlots);
+            // millis() wraps after 49 days; micros() would wrap after 71 minutes.
+            const uint64_t missed = (uint64_t)(millis() - murmurLostMillis) * 1000 / ExpressLRS_currAirRate_Modparams->interval;
+            MurmurResyncCounter(missed > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)missed);
         } else {
             FHSSsetCurrIndex(otaSync->fhssIndex);
             OtaNonce = otaSync->nonce;
@@ -1754,6 +1783,35 @@ static void cycleRfMode(unsigned long now)
 {
     if (connectionState == connected || connectionState == wifiUpdate || InBindingMode)
         return;
+
+#if defined(MURMUR_ENCRYPT)
+    // A locked receiver keeps the rate it connected on, but a SYNC can move it. If
+    // nothing answers there, alternate with the locked rate, so the receiver always
+    // returns to the rate it connected on.
+    if (LockRFmode && connectionState == disconnected)
+    {
+        const uint8_t rate = ExpressLRS_currAirRate_Modparams->index;
+        // Its own timer, restarted on every rate change: tentative connections and
+        // aborted syncs restart RFmodeLastCycled, so that one could never run out.
+        if (rate != murmurSeenRate)
+        {
+            murmurSeenRate = rate; // just moved: give this rate a full period
+            murmurAltSince = now;
+            if (rate != murmurLockedRate) murmurAltRate = rate;
+        }
+        else if (murmurAltRate != murmurLockedRate && now - murmurAltSince > 4 * cycleInterval)
+        {
+            murmurSeenRate = rate == murmurLockedRate ? murmurAltRate : murmurLockedRate;
+            murmurAltSince = now;
+            LastSyncPacket = now;
+            SetRFLinkRate(murmurSeenRate, false);
+            LQCalc.reset100();
+            LQCalcDVDA.reset100();
+            Radio.RXnb();
+        }
+        return;
+    }
+#endif
 
     // Actually cycle the RF mode if not LOCK_ON_FIRST_CONNECTION
     if (LockRFmode == false && (now - RFmodeLastCycled) > (cycleInterval * RFmodeCycleMultiplier))

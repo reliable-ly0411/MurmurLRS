@@ -26,8 +26,9 @@ static void initSession(bool tx)
 }
 extern void MurmurTrackNonce();
 extern void MurmurResetCounter();
+extern void MurmurResyncCounter(uint32_t missedSlots);
 
-static OTA_Packet_s packets[6];
+static OTA_Packet_s packets[24];
 static uint8_t payloadSize;
 
 static void prepare(uint8_t packetSize, bool senderTx = true, uint32_t start = 10)
@@ -40,7 +41,7 @@ static void prepare(uint8_t packetSize, bool senderTx = true, uint32_t start = 1
         OtaNonce = counter;
         MurmurTrackNonce();
     }
-    for (unsigned i = 0; i < 6; ++i) {
+    for (unsigned i = 0; i < 24; ++i) {
         OtaNonce = start + i;
         std::memset(&packets[i], 0, sizeof(packets[i]));
         packets[i].std.type = PACKET_TYPE_DATA;
@@ -93,6 +94,30 @@ void test_acquisition_packets_remain_replay_protected()
         TEST_ASSERT_TRUE(receive(2, 12));
         TEST_ASSERT_FALSE(receive(0, 10));
         TEST_ASSERT_FALSE(receive(1, 11));
+    }
+}
+
+void test_nonce_aligned_only_while_packets_use_otanonce()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        prepare(size);
+        TEST_ASSERT_FALSE(MurmurNonceAligned());
+        receive(0, 10); receive(1, 11);
+        TEST_ASSERT_TRUE(receive(2, 12));
+        TEST_ASSERT_TRUE(MurmurNonceAligned());
+        // The receiver's slot clock runs one ahead: packets still decrypt, one slot
+        // back, within a few packets.
+        unsigned i = 3;
+        while (i < 12 && !receive(i, 10 + i + 1)) ++i;
+        TEST_ASSERT_LESS_THAN_UINT(12, i);
+        TEST_ASSERT_FALSE(MurmurNonceAligned());
+        // Clock corrected: back to OtaNonce itself within a few packets.
+        ++i;
+        while (i < 24 && !receive(i, 10 + i)) ++i;
+        TEST_ASSERT_LESS_THAN_UINT(24, i);
+        TEST_ASSERT_TRUE(MurmurNonceAligned());
+        MurmurResetCounter(); // disconnect or rate change
+        TEST_ASSERT_FALSE(MurmurNonceAligned());
     }
 }
 
@@ -323,18 +348,20 @@ void test_handshake_through_production_ota_hooks()
             MurmurGetEncKey(master);
             MurmurSession peer(!localTx,master,fixtureRandom,&peerRandom);
             MurmurSessionFrames frames;
+            unsigned changes=0; // MurmurSessionChanged() fires once when the session becomes ready
             if (!localTx) { peer.start(message); frames.queue(message); }
             for (unsigned step=0; step<1000; ++step) {
                 OtaNonce=step;
                 MurmurTrackNonce();
                 MurmurPoll(step*2);
+                if (MurmurSessionChanged()) ++changes;
                 OTA_Packet_s packet{};
                 if (MurmurPrepareSessionPacket(&packet)) {
                     OtaGeneratePacketCrc(&packet);
                     TEST_ASSERT_EQUAL(PACKET_TYPE_SESSION,packet.std.type);
                     if (step%7 && frames.receive(reinterpret_cast<uint8_t *>(&packet)+1,6,message)) {
                         uint8_t reply[50];
-                        if (peer.receive(message,50,reply) & MurmurSession::Send) frames.queue(reply);
+                        if (peer.receiveFramed(message,reply) & MurmurSession::Send) frames.queue(reply);
                     }
                 }
                 uint8_t frame[6];
@@ -349,6 +376,8 @@ void test_handshake_through_production_ota_hooks()
             }
             TEST_ASSERT_TRUE(MurmurSessionReady());
             TEST_ASSERT_TRUE(peer.active());
+            TEST_ASSERT_EQUAL(1,changes);
+            TEST_ASSERT_FALSE(MurmurSessionChanged());
             uint8_t up[16], down[16];
             peer.getKeys(up,down);
             OTA_Packet_s data{};
@@ -562,6 +591,29 @@ void test_disconnect_resets_preserve_cooperative_search_progress()
     TEST_ASSERT_TRUE(acquired);
 }
 
+// A long full-link loss: the RX timer stops, the TX keeps counting. Resync must
+// land on the TX epoch, not scan up to it (that took seconds after 30 s+ losses).
+void test_resync_after_long_disconnect_acquires_quickly()
+{
+    for (uint8_t size : {OTA4_PACKET_SIZE, OTA8_PACKET_SIZE}) {
+        for (int error : {0, -9, 9}) {
+            OtaUpdateSerializers(smWideOr8ch, size);
+            OtaNonce = 0; initSession(false);
+            uint32_t counter = 0;
+            for (; counter < 600; ++counter) { OtaNonce = counter; MurmurTrackNonce(); receivePeer(counter, size); }
+            MurmurResetCounter();               // LostConnection()
+            counter += 40000;                   // 2 minutes at 333 Hz
+            OtaNonce = counter;                 // SYNC
+            MurmurResyncCounter(40000 + error);
+            unsigned packets = 0;
+            while (!receivePeer(counter, size)) {
+                OtaNonce = ++counter; MurmurTrackNonce();
+                TEST_ASSERT_LESS_THAN(10, ++packets);
+            }
+        }
+    }
+}
+
 void test_cleartext_sync_is_discovery_only()
 {
     for (uint8_t size : {OTA4_PACKET_SIZE,OTA8_PACKET_SIZE}) {
@@ -625,6 +677,7 @@ int main()
     RUN_TEST(test_uplink_both_sizes);
     RUN_TEST(test_repeated_packet_cannot_acquire);
     RUN_TEST(test_acquisition_packets_remain_replay_protected);
+    RUN_TEST(test_nonce_aligned_only_while_packets_use_otanonce);
     RUN_TEST(test_downlink_both_sizes);
     RUN_TEST(test_tampering_does_not_consume_counter);
     RUN_TEST(test_nonce_wrap);
@@ -639,6 +692,7 @@ int main()
     RUN_TEST(test_handshake_through_production_ota_hooks);
     RUN_TEST(test_counter_exhaustion_blocks_application_packets);
     RUN_TEST(test_sparse_downlink_acquires_across_epochs);
+    RUN_TEST(test_resync_after_long_disconnect_acquires_quickly);
     RUN_TEST(test_cleartext_sync_is_discovery_only);
     RUN_TEST(test_rate_recovery_preserves_live_history_with_clock_overshoot);
     RUN_TEST(test_failed_validation_has_fixed_crypto_budget);

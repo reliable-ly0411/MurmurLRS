@@ -6,14 +6,15 @@
 static uint8_t master[16] = {1,2,3,4};
 static uint8_t txUp[16], txDown[16], rxUp[16], rxDown[16];
 static unsigned txInstalls, rxInstalls, txInvalidations, rxInvalidations;
-static void txInstall(const uint8_t *u, const uint8_t *d) { ++txInstalls; memcpy(txUp,u,16); memcpy(txDown,d,16); }
-static void rxInstall(const uint8_t *u, const uint8_t *d) { ++rxInstalls; memcpy(rxUp,u,16); memcpy(rxDown,d,16); }
-static void txInvalidate() { ++txInvalidations; }
-static void rxInvalidate() { ++rxInvalidations; }
-struct Random { uint32_t count; bool fail = false; explicit Random(uint32_t n) : count(n) {} };
+static bool txKeyed, rxKeyed; // keys installed in the OTA layer
+static void txInstall(const uint8_t *u, const uint8_t *d) { ++txInstalls; txKeyed = true; memcpy(txUp,u,16); memcpy(txDown,d,16); }
+static void rxInstall(const uint8_t *u, const uint8_t *d) { ++rxInstalls; rxKeyed = true; memcpy(rxUp,u,16); memcpy(rxDown,d,16); }
+static void txInvalidate() { ++txInvalidations; txKeyed = false; }
+static void rxInvalidate() { ++rxInvalidations; rxKeyed = false; }
+struct Random { uint32_t count; bool fail = false; unsigned failed = 0; explicit Random(uint32_t n) : count(n) {} };
 static bool randomBytes(void *ctx, uint8_t out[16]) {
     auto &r = *static_cast<Random *>(ctx);
-    if (r.fail) return false;
+    if (r.fail) { ++r.failed; return false; }
     ++r.count;
     memset(out, 0x55, 16);
     for (unsigned i=0; i<4; ++i) out[i] = r.count >> (i*8);
@@ -24,25 +25,32 @@ struct Pair {
     Random a{100}, b{200};
     std::unique_ptr<MurmurLink> tx, rx;
     uint32_t time = 0;
+    unsigned rcSlots = 0; // uplink slots that carried RC on installed keys
     Pair() {
         txInstalls = rxInstalls = txInvalidations = rxInvalidations = 0;
         bootTx(); bootRx();
     }
-    void bootTx() { tx.reset(new MurmurLink(true,master,randomBytes,&a,txInstall,txInvalidate)); }
-    void bootRx() { rx.reset(new MurmurLink(false,master,randomBytes,&b,rxInstall,rxInvalidate)); }
-    void step(bool loss = false, bool data = true) {
+    void bootTx() { txKeyed = false; tx.reset(new MurmurLink(true,master,randomBytes,&a,txInstall,txInvalidate)); }
+    void bootRx() { rxKeyed = false; rx.reset(new MurmurLink(false,master,randomBytes,&b,rxInstall,rxInvalidate)); }
+    // A keyless RX sends idle envelopes (index 15), as MurmurPrepareSessionPacket does.
+    void step(bool loss = false, bool data = true, bool downlink = true) {
         tx->poll(time); rx->poll(time);
         uint8_t f[6];
-        if (tx->takeFrame(f) && (!loss || time % 70 != 0)) {
+        const bool txSession = tx->takeFrame(f);
+        if (!txSession && txKeyed) ++rcSlots;
+        if (txSession && (!loss || time % 70 != 0)) {
             rx->receive(f);
             if (loss && time % 110 == 0) rx->receive(f);
         }
-        if (rx->takeFrame(f) && (!loss || time % 90 != 0)) {
+        const bool rxSends = rx->takeFrame(f);
+        if (!rxSends && !rx->ready()) { memset(f, 0, 6); f[0] = 15; }
+        if ((rxSends || !rx->ready()) && downlink && (!loss || time % 90 != 0)) {
             tx->receive(f);
             if (loss && time % 130 == 0) tx->receive(f);
         }
-        if (data && tx->ready() && rx->ready() && !memcmp(txUp,rxUp,16)) {
-            tx->authenticated(); rx->authenticated();
+        if (data && txKeyed && rxKeyed && !memcmp(txUp,rxUp,16)) {
+            rx->authenticated();
+            if (downlink) tx->authenticated();
         }
         time += 10;
     }
@@ -80,12 +88,218 @@ void test_entropy_failure_blocks_data_and_recovers() {
     p.a.fail=false; p.connect();
     TEST_ASSERT_TRUE(p.tx->ready());
 }
-void test_no_authenticated_downlink_forces_rekey() {
+// A probe that cannot get entropy must not leave the TX probing (TLM 1:2) for good.
+void test_entropy_failure_during_probe_keeps_session() {
     Pair p; p.connect();
-    unsigned old = txInvalidations;
-    for (unsigned i=0;i<600;++i) p.step(false,false);
-    TEST_ASSERT_GREATER_THAN(old,txInvalidations);
-    p.connect();
+    const uint8_t idle[6] = {15};
+    p.a.fail = true;
+    for (unsigned i=0;i<150;++i) { p.tx->receive(idle); p.step(false,true,false); }
+    TEST_ASSERT_EQUAL(1,p.a.failed); // one attempt in 1.5 s, not one per loop
+    p.a.fail = false;
+    for (unsigned i=0;i<100;++i) p.step();
+    TEST_ASSERT_TRUE(p.tx->ready());
+    TEST_ASSERT_EQUAL(1,txInstalls);
+}
+// Issue #26: losing the downlink must not stop the uplink.
+void test_downlink_loss_keeps_session() {
+    Pair p; p.connect();
+    uint8_t old[16]; memcpy(old,txUp,16);
+    const unsigned invalidations = txInvalidations;
+    for (unsigned i=0;i<6000;++i) {
+        p.step(false,true,false);
+        TEST_ASSERT_TRUE(p.tx->ready());
+    }
+    for (unsigned i=0;i<100;++i) p.step();
+    TEST_ASSERT_EQUAL(invalidations,txInvalidations);
+    TEST_ASSERT_EQUAL(1,txInstalls);
+    TEST_ASSERT_EQUAL_MEMORY(old,txUp,16);
+}
+void test_rx_reboot_rekeys_within_seconds() {
+    Pair p; p.connect();
+    uint8_t old[16]; memcpy(old,txUp,16);
+    p.bootRx();
+    unsigned steps = 0;
+    while (!(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16))) {
+        p.step();
+        TEST_ASSERT_LESS_THAN(300,++steps); // 3 s
+    }
+    TEST_ASSERT_NOT_EQUAL(0,memcmp(old,txUp,16));
+}
+void test_idle_envelopes_ignored_while_downlink_authenticates() {
+    Pair p; p.connect();
+    const unsigned invalidations = txInvalidations;
+    const uint8_t idle[6] = {15};
+    for (unsigned i=0;i<1000;++i) { p.tx->receive(idle); p.step(); }
+    TEST_ASSERT_EQUAL(invalidations,txInvalidations);
+    TEST_ASSERT_EQUAL(1,txInstalls);
+}
+// Idle envelopes carry no authentication. Forged ones while the downlink is
+// jammed must not stop RC: the TX keeps its keys until a fresh authenticated REPLY.
+void test_forged_idle_envelopes_cannot_drop_keys() {
+    Pair p; p.connect();
+    uint8_t old[16]; memcpy(old,txUp,16);
+    const unsigned invalidations = txInvalidations;
+    const uint8_t idle[6] = {15};
+    p.rcSlots = 0;
+    for (unsigned i=0;i<3000;++i) {
+        p.tx->receive(idle);
+        p.step(false,true,false);
+        TEST_ASSERT_TRUE(txKeyed);
+    }
+    TEST_ASSERT_GREATER_THAN(1400,p.rcSlots); // every other uplink slot (no TLM slots here)
+    TEST_ASSERT_EQUAL_MEMORY(old,txUp,16);
+    for (unsigned i=0;i<1000;++i) p.step();
+    TEST_ASSERT_TRUE(p.tx->ready());
+    TEST_ASSERT_TRUE(txKeyed && rxKeyed && !memcmp(txUp,rxUp,16));
+    TEST_ASSERT_EQUAL(invalidations,txInvalidations);
+}
+// A REPLY that arrives after authenticated downlink cancelled the probe is
+// stale. It must not start CONFIRM on every slot and stop RC with no retry.
+void test_late_reply_after_cancelled_probe_keeps_rc() {
+    Pair p; p.connect();
+    uint8_t old[16]; memcpy(old,txUp,16);
+    const uint8_t idle[6] = {15};
+    for (unsigned i=0;i<150;++i) { p.tx->receive(idle); p.step(false,true,false); }
+    TEST_ASSERT_FALSE(p.tx->ready()); // probing on the current keys
+    // The RX answers the HELLO; its REPLY is held back by the jammed downlink.
+    uint8_t reply[40][6]; unsigned n = 0;
+    for (unsigned i=0;n<40 && i<2000;++i, p.time += 10) {
+        p.tx->poll(p.time); p.rx->poll(p.time);
+        uint8_t f[6];
+        if (p.tx->takeFrame(f)) p.rx->receive(f);
+        if (p.rx->takeFrame(f)) memcpy(reply[n++], f, 6);
+    }
+    TEST_ASSERT_EQUAL(40,n);
+    p.tx->authenticated(); p.tx->poll(p.time += 10); // cancels the probe
+    TEST_ASSERT_TRUE(p.tx->ready());
+    for (unsigned i=0;i<n;++i) { p.tx->receive(reply[i]); p.tx->poll(p.time += 10); }
+    unsigned rc = 0;
+    for (unsigned i=0;i<100;++i) { uint8_t f[6]; p.tx->poll(p.time += 10); if (!p.tx->takeFrame(f)) ++rc; }
+    TEST_ASSERT_EQUAL(100,rc);
+    TEST_ASSERT_EQUAL_MEMORY(old,txUp,16);
+}
+// A rebooted RX that answers the HELLO of a cancelled probe repeats that REPLY and
+// sends no idle envelopes. The TX must start a fresh probe and rekey.
+void test_rebooted_rx_answering_cancelled_probe_rekeys() {
+    Pair p; p.connect();
+    const uint8_t idle[6] = {15};
+    for (unsigned i=0;i<150;++i) { p.tx->receive(idle); p.step(false,true,false); }
+    TEST_ASSERT_FALSE(p.tx->ready()); // probing on the current keys
+    uint8_t hello[20][6]; unsigned n = 0; // two passes: every fragment at least once
+    for (unsigned i=0;n<20 && i<400;++i) { uint8_t f[6]; p.tx->poll(p.time += 10); if (p.tx->takeFrame(f)) memcpy(hello[n++], f, 6); }
+    TEST_ASSERT_EQUAL(20,n);
+    p.tx->authenticated(); p.tx->poll(p.time += 10); // cancels the probe
+    TEST_ASSERT_TRUE(p.tx->ready());
+    for (unsigned i=0;i<50;++i) p.step();
+    uint8_t prev[16]; memcpy(prev,txUp,16);
+    p.bootRx();
+    for (unsigned i=0;i<n;++i) { p.rx->receive(hello[i]); p.rx->poll(p.time); }
+    unsigned steps = 0;
+    while (!(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16))) {
+        p.step();
+        TEST_ASSERT_LESS_THAN(500,++steps); // 5 s
+    }
+    TEST_ASSERT_NOT_EQUAL(0,memcmp(prev,txUp,16));
+}
+// The RX reboots after answering a HELLO but before the CONFIRM arrives: it can
+// never answer that CONFIRM. Its idle envelopes must restart the handshake at once,
+// not after the 10 s retry, with and without current keys on the TX.
+static void rebootRxDuringConfirm(Pair &p) {
+    for (unsigned i=0; i<2000; ++i, p.time += 10) {
+        p.tx->poll(p.time); p.rx->poll(p.time);
+        uint8_t f[6];
+        if (p.tx->takeFrame(f)) {
+            if ((f[0] & 15) == 0 && f[2] == 3) { p.bootRx(); return; } // first CONFIRM fragment
+            p.rx->receive(f);
+        }
+        const bool rxSends = p.rx->takeFrame(f);
+        if (!rxSends && !p.rx->ready()) { memset(f, 0, 6); f[0] = 15; }
+        if (rxSends || !p.rx->ready()) p.tx->receive(f);
+    }
+    TEST_FAIL_MESSAGE("TX never sent CONFIRM");
+}
+void test_rx_reboot_during_handshake_restarts_at_once() {
+    for (int keyed = 0; keyed < 2; ++keyed) {
+        Pair p;
+        if (keyed) { p.connect(); p.bootRx(); }
+        rebootRxDuringConfirm(p);
+        unsigned steps = 0;
+        while (!(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16))) {
+            p.step();
+            TEST_ASSERT_LESS_THAN(300,++steps); // 3 s, not 10
+        }
+    }
+}
+// Right after an RX reboot, an old HELLO from an earlier session reaches the RX
+// before any of its idle envelopes reach the TX. The RX then repeats its REPLY and
+// sends no idle envelopes; the TX must still start a probe and rekey.
+void test_rx_answering_old_hello_after_reboot_still_rekeys() {
+    Random c{300};
+    MurmurLink old(true, master, randomBytes, &c, [](const uint8_t *, const uint8_t *) {}, [] {});
+    old.poll(0);
+    uint8_t hello[10][6]; unsigned n = 0;
+    for (uint8_t f[6]; n < 10 && old.takeFrame(f); ) memcpy(hello[n++], f, 6);
+    TEST_ASSERT_EQUAL(10,n);
+    Pair p; p.connect();
+    uint8_t prev[16]; memcpy(prev,txUp,16);
+    p.bootRx();
+    for (unsigned i=0;i<n;++i) { p.rx->receive(hello[i]); p.rx->poll(p.time); }
+    unsigned steps = 0;
+    while (!(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16))) {
+        p.step();
+        TEST_ASSERT_LESS_THAN(500,++steps); // 5 s
+    }
+    TEST_ASSERT_NOT_EQUAL(0,memcmp(prev,txUp,16));
+}
+// A live RX repeating READY until it hears valid uplink is not a stray exchange:
+// with no authenticated downlink for seconds, the TX must not probe.
+void test_ready_repeats_without_downlink_do_not_probe() {
+    Pair p;
+    for (unsigned i=0; !(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16)); ++i) {
+        p.step(false,false);
+        TEST_ASSERT_LESS_THAN(2500,i);
+    }
+    for (unsigned i=0;i<300;++i) { p.step(false,false); TEST_ASSERT_TRUE(p.tx->ready()); }
+    TEST_ASSERT_EQUAL(1,txInstalls);
+}
+// A stray REPLY noted during a downlink gap is forgotten once authenticated
+// downlink returns: a later telemetry gap alone must not start a probe.
+void test_stray_reply_is_forgotten_after_good_downlink() {
+    Random c{300}, d{400};
+    MurmurLink old(true, master, randomBytes, &c, [](const uint8_t *, const uint8_t *) {}, [] {});
+    MurmurLink other(false, master, randomBytes, &d, [](const uint8_t *, const uint8_t *) {}, [] {});
+    old.poll(0);
+    for (unsigned i=0;i<10;++i) { uint8_t f[6]; if (old.takeFrame(f)) other.receive(f); other.poll(0); }
+    uint8_t reply[10][6]; unsigned n = 0;
+    for (uint8_t f[6]; n < 10 && other.takeFrame(f); ) memcpy(reply[n++], f, 6);
+    TEST_ASSERT_EQUAL(10,n);
+    Pair p; p.connect();
+    for (unsigned i=0;i<110;++i) p.step(false,true,false); // 1.1 s without downlink
+    // One pass of the REPLY's seven fragments: the last poll completes it.
+    for (unsigned i=0;i<7;++i) { p.tx->receive(reply[i]); p.tx->poll(p.time += 10); }
+    p.tx->authenticated(); // downlink is back before the next poll
+    for (unsigned i=0;i<50;++i) p.step();
+    for (unsigned i=0;i<200;++i) { p.step(false,true,false); TEST_ASSERT_TRUE(p.tx->ready()); }
+    TEST_ASSERT_EQUAL(1,txInstalls);
+}
+// Idle envelopes are not authenticated. Forged ones between a live RX's frames must
+// not restart the handshake: the RX's REPLY and READY repeats reset the idle run.
+static unsigned establishSteps(bool forgeIdle) {
+    Pair p;
+    const uint8_t idle[6] = {15,0,0,0,0,0};
+    unsigned steps = 0;
+    while (!(p.tx->ready() && p.rx->ready() && !memcmp(txUp,rxUp,16))) {
+        p.step();
+        if (forgeIdle) p.tx->receive(idle);
+        TEST_ASSERT_LESS_THAN(2500,++steps);
+    }
+    return steps;
+}
+void test_forged_idle_between_live_frames_does_not_restart() {
+    const unsigned clean = establishSteps(false);
+    const unsigned cleanInvalidations = txInvalidations;
+    TEST_ASSERT_EQUAL(clean,establishSteps(true));
+    TEST_ASSERT_EQUAL(cleanInvalidations,txInvalidations);
 }
 void test_overflow_and_malformed_frames_are_bounded() {
     Pair p;
@@ -96,7 +310,7 @@ void test_overflow_and_malformed_frames_are_bounded() {
     for (unsigned i=0;i<20;++i) p.step();
     p.connect(true);
     TEST_ASSERT_EQUAL(1,rxInstalls);
-    TEST_ASSERT_LESS_THAN(512,sizeof(MurmurLink));
+    TEST_ASSERT_LESS_THAN(656,sizeof(MurmurLink));
 }
 void test_counter_exhaustion_requests_fresh_session() {
     Pair p; p.connect();
@@ -149,7 +363,18 @@ int main() {
     RUN_TEST(test_link_loss_duplicates_and_no_reinstallation);
     RUN_TEST(test_independent_reboots_rekey);
     RUN_TEST(test_entropy_failure_blocks_data_and_recovers);
-    RUN_TEST(test_no_authenticated_downlink_forces_rekey);
+    RUN_TEST(test_entropy_failure_during_probe_keeps_session);
+    RUN_TEST(test_downlink_loss_keeps_session);
+    RUN_TEST(test_rx_reboot_rekeys_within_seconds);
+    RUN_TEST(test_idle_envelopes_ignored_while_downlink_authenticates);
+    RUN_TEST(test_forged_idle_envelopes_cannot_drop_keys);
+    RUN_TEST(test_late_reply_after_cancelled_probe_keeps_rc);
+    RUN_TEST(test_rebooted_rx_answering_cancelled_probe_rekeys);
+    RUN_TEST(test_rx_reboot_during_handshake_restarts_at_once);
+    RUN_TEST(test_rx_answering_old_hello_after_reboot_still_rekeys);
+    RUN_TEST(test_ready_repeats_without_downlink_do_not_probe);
+    RUN_TEST(test_stray_reply_is_forgotten_after_good_downlink);
+    RUN_TEST(test_forged_idle_between_live_frames_does_not_restart);
     RUN_TEST(test_overflow_and_malformed_frames_are_bounded);
     RUN_TEST(test_counter_exhaustion_requests_fresh_session);
     RUN_TEST(test_millis_wrap_does_not_break_establishment_or_liveness);

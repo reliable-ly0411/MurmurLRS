@@ -2,7 +2,7 @@
 
 <h1>MurmurLRS: Encrypted ExpressLRS</h1>
 
-<img alt="MurmurLRS banner: a drone sending encrypted packets to a ground station" src="/docs/banner.png" width="100%">
+<img alt="MurmurLRS encrypted radio link between a handheld RC transmitter and an FPV drone" src="/docs/banner.png" width="100%">
 
 [![Murmur encrypted checks](https://github.com/PotatoSpudowski/MurmurLRS/actions/workflows/murmur.yml/badge.svg)](https://github.com/PotatoSpudowski/MurmurLRS/actions/workflows/murmur.yml)
 [![Ascon-128](https://img.shields.io/badge/cipher-Ascon--128-blue?style=flat-square)](src/lib/MurmurEncrypt/)
@@ -14,21 +14,15 @@
 
 ---
 
-MurmurLRS is an open-source radio-link security project that adds Ascon-128 packet encryption, truncated authentication tags, and keyed frequency hopping to ExpressLRS. Packet sizes stay unchanged; cleartext SYNC packets are still used for radio synchronization. Protocol guarantees and current limitations are documented below.
-
-> [!WARNING]
-> **Use v0.10.0 for bench tests only. Do not fly.**
-> If the transmitter receives no authenticated telemetry for five seconds, it stops sending control commands. This can happen even when the receiver can still hear the transmitter. Both directions must work to restore control.
->
-> Thanks to [MUSTARDTIGERFPV for reporting this issue](https://github.com/ExpressLRS/ExpressLRS/discussions/1861#discussioncomment-20471232). We reproduced the loss of control commands in a host test and are working on a fix.
+MurmurLRS is an open-source radio-link security project that adds Ascon-128 packet encryption, truncated authentication tags, and keyed frequency hopping to ExpressLRS. Packet sizes stay unchanged. SYNC packets remain readable and carry an authentication tag. Protocol guarantees and current limitations are documented below.
 
 ## Quick facts
 
 - **What it is:** encrypted and authenticated ExpressLRS for FPV and RC links. It uses Ascon-128 AEAD, 14-bit tags for standard packets, 16-bit tags for full-resolution packets, keyed frequency hopping (FHSSv2), a replay window, and authenticated session keys.
-- **Compatibility:** based on **ExpressLRS 4.1.0 plus later upstream changes** (not 3.x). It is **not over-the-air compatible with stock ExpressLRS**. Flash both TX and RX with the same MurmurLRS revision and use the bundled Lua script.
+- **Compatibility:** based on **ExpressLRS 4.1.0 plus later upstream changes** (not 3.x). It is **not over-the-air compatible with stock ExpressLRS**. **Upgrade TX and RX together.** The v0.11.0 SYNC and handshake formats are incompatible with earlier releases. Use the bundled Lua script.
 - **Hardware:** same radio families as ExpressLRS. ESP32, ESP32-S3, ESP32-C3, ESP8285, SX127x, SX1280, LR1121, and LR2021.
 - **Install:** point the ELRS Configurator **Local** tab at `src/`, set a strong random binding phrase, then flash TX and RX. You can also build a matching pair with `tools/build_pair.py`.
-- **Status:** [v0.10.0](https://github.com/PotatoSpudowski/MurmurLRS/releases/tag/v0.10.0) source release, in active development. Protocol limits are listed under [Security limits](#security-limits).
+- **Status:** [v0.11.0](https://github.com/PotatoSpudowski/MurmurLRS/releases/tag/v0.11.0) source release, in active development. Protocol limits are listed under [Security limits](#security-limits).
 - **Source:** https://github.com/PotatoSpudowski/MurmurLRS. Machine-readable summary in [llms.txt](llms.txt).
 
 ## Upstream compatibility
@@ -41,6 +35,10 @@ Use the same MurmurLRS revision, binding phrase, and compatible RF settings on b
 
 ### Implemented
 
+- **Control during telemetry loss.** Once the link is established, the transmitter keeps sending RC commands if telemetry stops. Startup and recovery after a reboot still require a working return link. Recovery can take several seconds.
+- **Faster session setup.** The handshake uses 22 packets instead of 40 before retries. The receiver retains partial messages across interruptions, and the transmitter restarts an interrupted exchange when it detects another receiver reboot.
+- **Authenticated SYNC.** The receiver checks a keyed tag before acting on SYNC packets. While recent authenticated data confirms its timing and hop position, it ignores conflicting timing or hop updates.
+- **Gemini telemetry.** Both radios send the same encrypted telemetry packet. This keeps the counters aligned and reduces the maximum payload per telemetry slot compared with split transmission.
 - **Packet encryption and authentication.** RC/data packets pass through Ascon-128; handshake messages use HMAC-SHA-256. A 14-bit tag for standard packets or 16-bit tag for full-resolution packets replaces the CRC. These short tags provide limited forgery resistance, not full-strength authentication.
 - **Cryptographic FHSS (FHSSv2).** ASCON-XOF generates a keyed hop sequence, with rejection sampling and Fisher-Yates shuffling. Its secrecy depends on the encryption key's secrecy.
 - **Replay window.** A 64-packet sliding window checks reconstructed counters and survives connection/rate resets within a session. New sessions install fresh directional keys after an authenticated challenge exchange.
@@ -100,9 +98,9 @@ python3 tools/build_pair.py \
 
 Supply `MURMUR_BINDING_PHRASE` through your local environment; optionally supply the separate `MURMUR_WIFI_PASSWORD`. Choose a domain permitted in your region and verify the profiles against your actual boards. The command builds in a temporary checkout, ignores local bench/diagnostic options, and never uploads or flashes anything. The private output contains TX/RX binaries, hardware layouts, the matching Lua script, build logs, and a manifest with the source revision and SHA-256 checksums. The manifest is written only after both builds succeed; a failed run may leave partial output for troubleshooting. Existing output directories are never overwritten.
 
-[MurmurLRS v0.10.0](https://github.com/PotatoSpudowski/MurmurLRS/releases/tag/v0.10.0) is a source release; see the [changelog](CHANGELOG.md) for changes and compatibility requirements. CI checks use public fixture credentials and verify compilation; they are not privately provisioned device builds. See [release policy](RELEASING.md) for the distinction between commits, builds, and releases.
+[MurmurLRS v0.11.0](https://github.com/PotatoSpudowski/MurmurLRS/releases/tag/v0.11.0) is a source release; see the [changelog](CHANGELOG.md) for changes and compatibility requirements. CI checks use public fixture credentials and verify compilation; they are not privately provisioned device builds. See [release policy](RELEASING.md) for the distinction between commits, builds, and releases.
 
-**Migration:** rebuild and flash both endpoints. Session-enabled firmware requires the new handshake on both TX and RX; it cannot exchange application packets with earlier MurmurLRS images. The full-phrase key format is incompatible with older UID-derived firmware, even for the same phrase. Changing the phrase in the device's WiFi UI changes ELRS binding settings but does not replace the compiled encryption key; rebuild both endpoints to change that key. Firmware images and build directories contain the key and must be treated as secret.
+**Migration.** Rebuild and flash both endpoints from v0.11.0. A v0.10.0 device cannot connect to a v0.11.0 peer. The full-phrase key format is incompatible with older UID-derived firmware, even for the same phrase. Changing the phrase in the device's WiFi UI changes ELRS binding settings but does not replace the compiled encryption key; rebuild both endpoints to change that key. Firmware images and build directories contain the key and must be treated as secret.
 
 **Wi-Fi management:** encrypted builds leave Wi-Fi management disabled unless a separate random 32-character hexadecimal `MURMUR_WIFI_PASSWORD` is provisioned in the build environment. When enabled, connect directly to the device's protected AP using that credential, then log in to the web interface as `admin` with the same credential. Home-network mode, firmware download, TCP/MSP bridging, and UDP joystick services are disabled in encrypted builds. Wired updates remain available. See [management access](src/lib/MurmurSession/README.md#wi-fi-management).
 
@@ -123,10 +121,10 @@ RC/data packet sizes and air rates stay unchanged; the authentication tag replac
   An optional stronger 32-bit tag mode is tracked in [#24](https://github.com/PotatoSpudowski/MurmurLRS/issues/24).
 - Phrase derivation is a fast hash, not password stretching. The ELRS UID also permits checking phrase guesses, so use a high-entropy, unique phrase. Disclosure of the UID alone no longer directly determines the key.
 - Session freshness depends on boot entropy. The firmware negotiates directional traffic keys before accepting application packets, preserves replay history through rate/connection changes, and suspends traffic for rekey before counter exhaustion. On-device entropy and restart behavior require hardware validation.
-- SYNC packets remain cleartext and use the stock CRC; they are not authenticated by the packet AEAD.
+- SYNC packets remain cleartext and carry a tag keyed by the master key in place of the stock CRC. Like the data tags, the SYNC tag is 14 or 16 bits, so a random guess succeeds with probability 1/16,384 or 1/65,536. The tag alone cannot distinguish a repeated SYNC packet from a fresh one.
 - No forward secrecy is implemented. The project does not claim resistance to physical key extraction, jamming, or all packet injection attacks.
 
-The [authenticated session protocol](src/lib/MurmurSession/README.md) is integrated into TX/RX through bounded radio mailboxes. It provides two-way challenge exchange, separate directional keys, retry-safe confirmation, and recovery after loss of authenticated downlink. Encrypted mode requires return traffic: telemetry Off/Disarmed-Off uses 1:16, very sparse ratios are capped, and RX Force Telemetry Off is ignored. Handshake and recovery temporarily suspend application traffic.
+The [authenticated session protocol](src/lib/MurmurSession/README.md) is integrated into TX/RX through bounded radio mailboxes. It provides two-way challenge exchange, separate directional keys, retry-safe confirmation, and rekeying after a receiver reboot. Encrypted mode requires return traffic: telemetry Off/Disarmed-Off uses 1:16, very sparse ratios are capped, and RX Force Telemetry Off is ignored. The initial handshake suspends application traffic. Telemetry loss alone does not: the TX keeps sending RC, and after a receiver reboot it keeps the current keys until the receiver answers a new handshake.
 
 These constraints need to be considered together; cipher test vectors alone do not establish the security of the radio protocol. See [the PrivacyLRS discussion](https://github.com/PotatoSpudowski/MurmurLRS/issues/16) and [session-key proposal](https://github.com/PotatoSpudowski/MurmurLRS/issues/14).
 
@@ -143,9 +141,9 @@ cd src/lib/MurmurEncrypt
 make test
 ```
 
-The C suite contains 62 tests covering cipher vectors, packet authentication, replay checks, FHSSv2, acquisition, and simulated long-running sessions. The stock native PlatformIO suite contains 180 tests.
+The C suite contains 66 tests covering cipher vectors, packet authentication, SYNC frame authentication, replay checks, FHSSv2, acquisition, and simulated long-running sessions. The stock native PlatformIO suite contains 180 tests.
 
-`MURMUR_BINDING_PHRASE=ci-only-not-a-secret ../venv/bin/pio test -e native_murmur` (from `src/`) runs 57 tests exercising the production encrypted OTA hooks for both packet sizes, replay-resistant acquisition/relock, packet loss, tampering, nonce wrap, rate transitions, and late joins beyond epoch 255. It also tests session negotiation through the OTA hooks, independent reboots, entropy failure, counter exhaustion, bounded recovery mailboxes, and the Wi-Fi request guard. Adding `PLATFORMIO_BUILD_FLAGS=-DMURMUR_LINK_DIAGNOSTICS` includes the diagnostic regression for 58 tests; both configurations run in CI. The 13 Python provisioning tests run with `python -m unittest discover -s src/python/tests -p test_murmur_key.py` from the repo root.
+`MURMUR_BINDING_PHRASE=ci-only-not-a-secret ../venv/bin/pio test -e native_murmur` (from `src/`) runs 79 tests exercising the production encrypted OTA hooks for both packet sizes, replay-resistant acquisition/relock, packet loss, tampering, nonce wrap, rate transitions, and late joins beyond epoch 255. It also tests session negotiation through the OTA hooks, independent reboots, entropy failure, counter exhaustion, bounded recovery mailboxes, and the Wi-Fi request guard. Adding `PLATFORMIO_BUILD_FLAGS=-DMURMUR_LINK_DIAGNOSTICS` includes the diagnostic regression for 80 tests; both configurations run in CI. The 13 Python provisioning tests run with `python -m unittest discover -s src/python/tests -p test_murmur_key.py` from the repo root.
 
 The [encrypted CI workflow](.github/workflows/murmur.yml) compiles seven firmware targets with `MURMUR_ENCRYPT`, including both LilyGO bench roles; the upstream workflow exercises native tests and stock builds. Simulation does not replace over-the-air testing.
 
